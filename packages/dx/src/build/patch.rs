@@ -96,6 +96,7 @@ pub struct CachedSymbol {
     pub kind: SymbolKind,
     pub is_undefined: bool,
     pub is_weak: bool,
+    pub is_tlv: bool,
     pub size: u64,
     pub flags: SymbolFlags<SectionId, SymbolId>,
 }
@@ -152,6 +153,7 @@ impl HotpatchModuleCache {
                                     },
                                     is_undefined,
                                     is_weak: false,
+                                    is_tlv: false,
                                     size: 0,
                                     flags: SymbolFlags::None,
                                 },
@@ -172,6 +174,7 @@ impl HotpatchModuleCache {
                                     kind: SymbolKind::Data,
                                     is_undefined,
                                     is_weak: false,
+                                    is_tlv: false,
                                     size: 0,
                                     flags: SymbolFlags::None,
                                 },
@@ -279,6 +282,7 @@ impl HotpatchModuleCache {
                 let obj = File::parse(&old_bytes as &[u8])?;
                 let symbol_table = obj
                     .symbols()
+                    .filter(|s| !s.is_undefined())
                     .filter_map(|s| {
                         let flags = match s.flags() {
                             SymbolFlags::None => SymbolFlags::None,
@@ -295,6 +299,10 @@ impl HotpatchModuleCache {
                                 address: s.address(),
                                 is_undefined: s.is_undefined(),
                                 is_weak: s.is_weak(),
+                                is_tlv: s
+                                    .section_index()
+                                    .and_then(|i| obj.section_by_index(i).ok())
+                                    .is_some_and(|s| s.kind() == object::SectionKind::TlsVariables),
                                 kind: s.kind(),
                                 size: s.size(),
                                 flags,
@@ -985,6 +993,11 @@ pub fn create_undefined_symbol_stub(
 
         let abs_addr = sym.address + aslr_offset;
 
+        if sym.is_tlv {
+            emit_macho_tlv_stub(&mut obj, &name[name_offset..], abs_addr)?;
+            continue;
+        }
+
         match sym.kind {
             // Handle synthesized window linker cross-dll statics.
             //
@@ -1277,6 +1290,63 @@ pub fn create_undefined_symbol_stub(
     }
 
     Ok(obj.write()?)
+}
+
+fn emit_macho_tlv_stub(
+    obj: &mut object::write::Object<'_>,
+    name: &str,
+    original: u64,
+) -> Result<()> {
+    let code: Vec<u8> = match obj.architecture() {
+        object::Architecture::Aarch64 => [
+            0xa9bf7bf0u32,
+            0xf9400400,
+            0xf9400010,
+            0xd63f0200,
+            0xa8c17bf0,
+            0xd65f03c0,
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect(),
+        object::Architecture::X86_64 => vec![0x57, 0x48, 0x8b, 0x7f, 0x08, 0xff, 0x17, 0x5f, 0xc3],
+        arch => {
+            return Err(PatchError::UnsupportedPlatform(format!(
+                "Mach-O TLS on {arch:?}"
+            )));
+        }
+    };
+    let text = obj.section_id(StandardSection::Text);
+    let thunk = obj.append_section_data(text, &code, 8);
+    let text_symbol = obj.section_symbol(text);
+    let data = obj.section_id(StandardSection::Data);
+    let mut descriptor = [0u8; 24];
+    descriptor[8..16].copy_from_slice(&original.to_le_bytes());
+    let offset = obj.append_section_data(data, &descriptor, 8);
+    obj.add_symbol(Symbol {
+        name: name.as_bytes().to_vec(),
+        value: offset,
+        size: 24,
+        kind: SymbolKind::Data,
+        scope: SymbolScope::Linkage,
+        weak: false,
+        section: SymbolSection::Section(data),
+        flags: SymbolFlags::None,
+    });
+    obj.add_relocation(
+        data,
+        object::write::Relocation {
+            offset,
+            symbol: text_symbol,
+            addend: thunk as i64,
+            flags: object::RelocationFlags::Generic {
+                kind: object::RelocationKind::Absolute,
+                encoding: object::RelocationEncoding::Generic,
+                size: 64,
+            },
+        },
+    )?;
+    Ok(())
 }
 
 fn collect_stub_symbols_from_path(
@@ -1785,5 +1855,109 @@ fn main_sentinel(triple: &Triple) -> &'static str {
         }
 
         _ => "main",
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macho_tlv_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn macho_tls_uses_original_storage_and_relocated_initializers() {
+        use std::ffi::{CString, c_char, c_void};
+        use std::process::Command;
+
+        unsafe extern "C" {
+            fn dlopen(path: *const c_char, flags: i32) -> *mut c_void;
+            fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+        }
+
+        fn compile(args: &[&str], dir: &Path) {
+            let output = Command::new("clang")
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        fn load(path: &Path) -> *mut c_void {
+            let path = CString::new(path.to_str().unwrap()).unwrap();
+            let handle = unsafe { dlopen(path.as_ptr(), 2) };
+            assert!(!handle.is_null());
+            handle
+        }
+
+        fn symbol(handle: *mut c_void, name: &str) -> usize {
+            let name = CString::new(name).unwrap();
+            let address = unsafe { dlsym(handle, name.as_ptr()) };
+            assert!(!address.is_null());
+            address as usize
+        }
+
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("base.c"),
+            r#"
+long global_value = 7;
+__thread long zero_tls[32];
+__thread long *pointer_tls = &global_value;
+__thread unsigned char aligned_tls[64] __attribute__((aligned(64))) = {1};
+long *zero_address(void) { return zero_tls; }
+long *pointer_value(void) { return pointer_tls; }
+void *aligned_address(void) { return aligned_tls; }
+int main(void) { return 0; }
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("consumer.c"),
+            r#"
+extern __thread long zero_tls[32];
+extern __thread long *pointer_tls;
+extern __thread unsigned char aligned_tls[64];
+long *zero_address(void) { return zero_tls; }
+long *pointer_value(void) { return pointer_tls; }
+void *aligned_address(void) { return aligned_tls; }
+"#,
+        )
+        .unwrap();
+        compile(&["-dynamiclib", "base.c", "-o", "base.dylib"], dir.path());
+        compile(&["-O2", "-c", "consumer.c", "-o", "consumer.o"], dir.path());
+        let base_path = dir.path().join("base.dylib");
+        let base = load(&base_path);
+        let triple = Triple::host();
+        let cache = HotpatchModuleCache::new(&base_path, &triple).unwrap();
+        let stub = create_undefined_symbol_stub(
+            &cache,
+            &[dir.path().join("consumer.o")],
+            &triple,
+            symbol(base, "main") as u64,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("stub.o"), stub).unwrap();
+        compile(
+            &["-dynamiclib", "consumer.o", "stub.o", "-o", "patch.dylib"],
+            dir.path(),
+        );
+        let patch = load(&dir.path().join("patch.dylib"));
+        let functions: Vec<_> = ["zero_address", "pointer_value", "aligned_address"]
+            .into_iter()
+            .map(|name| (symbol(base, name), symbol(patch, name)))
+            .collect();
+        let check = move || {
+            for &(old, new) in &functions {
+                let old: unsafe extern "C" fn() -> usize = unsafe { std::mem::transmute(old) };
+                let new: unsafe extern "C" fn() -> usize = unsafe { std::mem::transmute(new) };
+                assert_eq!(unsafe { old() }, unsafe { new() });
+            }
+        };
+        check();
+        std::thread::spawn(check).join().unwrap();
     }
 }
