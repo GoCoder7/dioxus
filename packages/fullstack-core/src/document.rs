@@ -51,6 +51,21 @@ impl<D: Document> Document for FullstackWebDocument<D> {
         self.document.create_link(props);
     }
 
+    fn upsert_head_element(
+        &self,
+        key: &str,
+        tag: &str,
+        attributes: &[(&str, String)],
+        contents: Option<String>,
+    ) {
+        self.document
+            .upsert_head_element(key, tag, attributes, contents);
+    }
+
+    fn remove_head_element(&self, key: &str) {
+        self.document.remove_head_element(key);
+    }
+
     fn create_head_component(&self) -> bool {
         !head_element_written_on_server()
     }

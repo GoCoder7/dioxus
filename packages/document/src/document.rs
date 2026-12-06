@@ -5,6 +5,9 @@ use super::*;
 /// A context for the document
 pub type DocumentContext = Arc<dyn Document>;
 
+/// The HTML attribute used to identify keyed head elements managed by Dioxus.
+pub const HEAD_KEY_ATTR: &str = "data-dioxus-head-key";
+
 fn format_string_for_js(s: &str) -> String {
     let escaped = s
         .replace('\\', "\\\\")
@@ -46,6 +49,32 @@ pub fn create_element_in_head(
         .unwrap_or("null".to_string());
     let tag = format_string_for_js(tag);
     format!(r#"{helpers};window.createElementInHead({tag}, {attributes}, {children});"#)
+}
+
+/// Build a JS snippet that inserts or updates a keyed element in `document.head`.
+pub fn upsert_element_in_head(
+    key: &str,
+    tag: &str,
+    attributes: &[(&str, String)],
+    contents: Option<String>,
+) -> String {
+    let key_js = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_string());
+    let tag_js = serde_json::to_string(tag).unwrap_or_else(|_| "\"\"".to_string());
+    let attrs_js = serde_json::to_string(attributes).unwrap_or_else(|_| "[]".to_string());
+    let contents_js = serde_json::to_string(&contents).unwrap_or_else(|_| "null".to_string());
+    let key_attr = HEAD_KEY_ATTR;
+    format!(
+        r#"(function(key,tag,attrs,contents){{const head=document.head;if(!head)return;let el=null;for(const child of head.children){{if(child.getAttribute("{key_attr}")===key){{el=child;break;}}}}if(!el){{const idPair=attrs.find(([k])=>k==="id");if(idPair){{const byId=document.getElementById(idPair[1]);if(byId&&byId.parentNode===head&&byId.tagName.toLowerCase()===tag.toLowerCase()){{el=byId;el.setAttribute("{key_attr}",key);}}}}}}const created=!el;if(!el){{el=document.createElement(tag);el.setAttribute("{key_attr}",key);}}const nextNames=new Set(attrs.map(([k])=>k.toLowerCase()));for(const attr of Array.from(el.attributes)){{if(attr.name!=="{key_attr}"&&!nextNames.has(attr.name.toLowerCase())){{el.removeAttribute(attr.name);}}}}for(const[k,v]of attrs){{if(el.getAttribute(k)!==v){{el.setAttribute(k,v);}}}}if(contents!==null){{if(el.textContent!==contents){{el.textContent=contents;}}}}else if(!created&&el.textContent){{el.textContent="";}}if(created){{head.appendChild(el);}}}})({key_js},{tag_js},{attrs_js},{contents_js});"#
+    )
+}
+
+/// Build a JS snippet that removes a keyed element from `document.head`.
+pub fn remove_element_in_head(key: &str) -> String {
+    let key_js = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_string());
+    let key_attr = HEAD_KEY_ATTR;
+    format!(
+        r#"(function(key){{const head=document.head;if(!head)return;for(const child of Array.from(head.children)){{if(child.getAttribute("{key_attr}")===key){{child.remove();}}}}}})({key_js});"#
+    )
 }
 
 /// A provider for document-related functionality.
@@ -106,6 +135,25 @@ pub trait Document: 'static {
         self.create_head_element("link", &attributes, None);
     }
 
+    /// Insert or update a keyed element in the document head.
+    ///
+    /// Elements are matched by `data-dioxus-head-key` and reconciled in place
+    /// without consuming positional hydration slots.
+    fn upsert_head_element(
+        &self,
+        key: &str,
+        tag: &str,
+        attributes: &[(&str, String)],
+        contents: Option<String>,
+    ) {
+        self.eval(upsert_element_in_head(key, tag, attributes, contents));
+    }
+
+    /// Remove a keyed element from the document head.
+    fn remove_head_element(&self, key: &str) {
+        self.eval(remove_element_in_head(key));
+    }
+
     /// Check if we should create a new head component at all. If it returns false, the head component will be skipped.
     ///
     /// This runs once per head component and is used to hydrate head components in fullstack.
@@ -149,4 +197,6 @@ impl Document for NoOpDocument {
     fn create_script(&self, _: ScriptProps) {}
     fn create_style(&self, _: StyleProps) {}
     fn create_link(&self, _: LinkProps) {}
+    fn upsert_head_element(&self, _: &str, _: &str, _: &[(&str, String)], _: Option<String>) {}
+    fn remove_head_element(&self, _: &str) {}
 }

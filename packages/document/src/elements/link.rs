@@ -134,12 +134,33 @@ impl LinkProps {
 /// Any updates to the props after the first render will not be reflected in the head.
 ///
 /// </div>
+fn link_head_key(attributes: &[(&str, String)]) -> Option<String> {
+    if let Some(id) = find_attr_value(attributes, "id") {
+        return Some(format!("link:id:{id}"));
+    }
+    if find_attr_value(attributes, "rel")
+        .as_deref()
+        .is_some_and(|rel| rel.eq_ignore_ascii_case("canonical"))
+    {
+        return Some("link:rel:canonical".to_string());
+    }
+    None
+}
+
 #[doc(alias = "<link>")]
 #[component]
 pub fn Link(props: LinkProps) -> Element {
-    use_update_warning(&props, "Link {}");
+    let attributes = props.attributes();
+    let key = link_head_key(&attributes);
+    let is_keyed = key.is_some();
+
+    use_update_warning_if(!is_keyed, &props, "Link {}");
+    use_keyed_head_element(key, "link", attributes, None);
 
     use_hook(|| {
+        if is_keyed {
+            return;
+        }
         let document = document();
         let mut insert_link = document.create_head_component();
         if let Some(href) = &props.href
