@@ -22,13 +22,71 @@ pub(crate) fn reset_renderer() {
     RENDERER.write().clear();
 }
 
+enum HeadEntry {
+    Element(Element),
+    Keyed {
+        key: String,
+        tag: String,
+        attributes: Vec<(String, String)>,
+        contents: Option<String>,
+    },
+}
+
 #[derive(Default)]
 struct ServerDocumentInner {
     streaming: bool,
     title: Option<String>,
-    meta: Vec<Element>,
-    link: Vec<Element>,
-    script: Vec<Element>,
+    meta: Vec<HeadEntry>,
+    link: Vec<HeadEntry>,
+    script: Vec<HeadEntry>,
+}
+
+fn write_escaped_html(to: &mut impl std::fmt::Write, value: &str) -> std::fmt::Result {
+    for ch in value.chars() {
+        match ch {
+            '&' => to.write_str("&amp;")?,
+            '"' => to.write_str("&quot;")?,
+            '<' => to.write_str("&lt;")?,
+            '>' => to.write_str("&gt;")?,
+            _ => to.write_char(ch)?,
+        }
+    }
+    Ok(())
+}
+
+fn render_keyed_head_entry(
+    to: &mut impl std::fmt::Write,
+    key: &str,
+    tag: &str,
+    attributes: &[(String, String)],
+    contents: Option<&str>,
+) -> std::fmt::Result {
+    write!(to, "<{tag} {}=\"", dioxus_document::HEAD_KEY_ATTR)?;
+    write_escaped_html(to, key)?;
+    to.write_char('"')?;
+
+    for (name, value) in attributes {
+        if name == dioxus_document::HEAD_KEY_ATTR {
+            continue;
+        }
+        write!(to, " {name}=\"")?;
+        write_escaped_html(to, value)?;
+        to.write_char('"')?;
+    }
+
+    if tag.eq_ignore_ascii_case("meta") || tag.eq_ignore_ascii_case("link") {
+        to.write_char('>')
+    } else {
+        to.write_char('>')?;
+        if let Some(contents) = contents {
+            if tag.eq_ignore_ascii_case("style") || tag.eq_ignore_ascii_case("script") {
+                to.write_str(contents)?;
+            } else {
+                write_escaped_html(to, contents)?;
+            }
+        }
+        write!(to, "</{tag}>")
+    }
 }
 
 /// A Document provider that collects all contents injected into the head for SSR rendering.
@@ -47,13 +105,27 @@ impl ServerDocument {
 
     pub(crate) fn render(&self, to: &mut impl std::fmt::Write) -> std::fmt::Result {
         let myself = self.0.borrow();
-        let element = rsx! {
-            {myself.meta.iter().map(|m| rsx! { {m} })}
-            {myself.link.iter().map(|l| rsx! { {l} })}
-            {myself.script.iter().map(|s| rsx! { {s} })}
-        };
-
-        RENDERER.write().render_element_to(to, element)?;
+        let mut renderer = RENDERER.write();
+        for entry in myself
+            .meta
+            .iter()
+            .chain(myself.link.iter())
+            .chain(myself.script.iter())
+        {
+            match entry {
+                HeadEntry::Element(element) => {
+                    renderer.render_element_to(to, rsx! { {element} })?;
+                }
+                HeadEntry::Keyed {
+                    key,
+                    tag,
+                    attributes,
+                    contents,
+                } => {
+                    render_keyed_head_entry(to, key, tag, attributes, contents.as_deref())?;
+                }
+            }
+        }
 
         Ok(())
     }
@@ -94,7 +166,7 @@ impl Document for ServerDocument {
     }
 
     fn create_meta(&self, props: MetaProps) {
-        self.0.borrow_mut().meta.push(rsx! {
+        self.0.borrow_mut().meta.push(HeadEntry::Element(rsx! {
             meta {
                 name: props.name,
                 charset: props.charset,
@@ -104,12 +176,12 @@ impl Document for ServerDocument {
                 "data": props.data,
                 ..props.additional_attributes,
             }
-        });
+        }));
     }
 
     fn create_script(&self, props: ScriptProps) {
         let children = props.script_contents().ok();
-        self.0.borrow_mut().script.push(rsx! {
+        self.0.borrow_mut().script.push(HeadEntry::Element(rsx! {
             script {
                 src: props.src,
                 defer: props.defer,
@@ -123,12 +195,12 @@ impl Document for ServerDocument {
                 ..props.additional_attributes,
                 {children}
             }
-        });
+        }));
     }
 
     fn create_style(&self, props: StyleProps) {
         let contents = props.style_contents().ok();
-        self.0.borrow_mut().script.push(rsx! {
+        self.0.borrow_mut().script.push(HeadEntry::Element(rsx! {
             style {
                 media: props.media,
                 nonce: props.nonce,
@@ -136,11 +208,11 @@ impl Document for ServerDocument {
                 ..props.additional_attributes,
                 {contents}
             }
-        })
+        }))
     }
 
     fn create_link(&self, props: LinkProps) {
-        self.0.borrow_mut().link.push(rsx! {
+        self.0.borrow_mut().link.push(HeadEntry::Element(rsx! {
             link {
                 rel: props.rel,
                 media: props.media,
@@ -158,12 +230,152 @@ impl Document for ServerDocument {
                 blocking: props.blocking,
                 ..props.additional_attributes,
             }
-        })
+        }))
+    }
+
+    fn upsert_head_element(
+        &self,
+        key: &str,
+        tag: &str,
+        attributes: &[(&str, String)],
+        contents: Option<String>,
+    ) {
+        self.warn_if_streaming();
+        let entry = HeadEntry::Keyed {
+            key: key.to_string(),
+            tag: tag.to_string(),
+            attributes: attributes
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), v.clone()))
+                .collect(),
+            contents,
+        };
+
+        let mut inner = self.0.borrow_mut();
+        let bucket = match tag {
+            "meta" => {
+                inner
+                    .link
+                    .retain(|e| !matches!(e, HeadEntry::Keyed { key: k, .. } if k == key));
+                inner
+                    .script
+                    .retain(|e| !matches!(e, HeadEntry::Keyed { key: k, .. } if k == key));
+                &mut inner.meta
+            }
+            "link" => {
+                inner
+                    .meta
+                    .retain(|e| !matches!(e, HeadEntry::Keyed { key: k, .. } if k == key));
+                inner
+                    .script
+                    .retain(|e| !matches!(e, HeadEntry::Keyed { key: k, .. } if k == key));
+                &mut inner.link
+            }
+            _ => {
+                inner
+                    .meta
+                    .retain(|e| !matches!(e, HeadEntry::Keyed { key: k, .. } if k == key));
+                inner
+                    .link
+                    .retain(|e| !matches!(e, HeadEntry::Keyed { key: k, .. } if k == key));
+                &mut inner.script
+            }
+        };
+
+        if let Some(existing) = bucket
+            .iter_mut()
+            .find(|e| matches!(e, HeadEntry::Keyed { key: k, .. } if k == key))
+        {
+            *existing = entry;
+        } else {
+            bucket.push(entry);
+        }
+    }
+
+    fn remove_head_element(&self, key: &str) {
+        let mut inner = self.0.borrow_mut();
+        inner
+            .meta
+            .retain(|e| !matches!(e, HeadEntry::Keyed { key: k, .. } if k == key));
+        inner
+            .link
+            .retain(|e| !matches!(e, HeadEntry::Keyed { key: k, .. } if k == key));
+        inner
+            .script
+            .retain(|e| !matches!(e, HeadEntry::Keyed { key: k, .. } if k == key));
     }
 
     fn create_head_component(&self) -> bool {
         self.warn_if_streaming();
         self.serialize_for_hydration();
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_document_keyed_upsert_dedups_updates_and_removes() {
+        let doc = ServerDocument::default();
+
+        doc.upsert_head_element(
+            "meta:name:description",
+            "meta",
+            &[
+                ("name", "description".to_string()),
+                ("content", "First \"desc\"".to_string()),
+            ],
+            None,
+        );
+        doc.upsert_head_element(
+            "meta:name:description",
+            "meta",
+            &[
+                ("name", "description".to_string()),
+                ("content", "Updated & <desc>".to_string()),
+            ],
+            None,
+        );
+        doc.upsert_head_element(
+            "link:rel:canonical",
+            "link",
+            &[
+                ("rel", "canonical".to_string()),
+                ("href", "https://example.com/a".to_string()),
+            ],
+            None,
+        );
+        doc.upsert_head_element(
+            "style:id:theme",
+            "style",
+            &[("id", "theme".to_string())],
+            Some("div > p { color: red; }".to_string()),
+        );
+
+        let mut html = String::new();
+        doc.render(&mut html).unwrap();
+
+        assert_eq!(
+            html.matches("data-dioxus-head-key=\"meta:name:description\"")
+                .count(),
+            1
+        );
+        assert!(html.contains("content=\"Updated &amp; &lt;desc&gt;\""));
+        assert!(!html.contains("First"));
+        assert!(html.contains(
+            "<link data-dioxus-head-key=\"link:rel:canonical\" rel=\"canonical\" href=\"https://example.com/a\">"
+        ));
+        assert!(html.contains(
+            "<style data-dioxus-head-key=\"style:id:theme\" id=\"theme\">div > p { color: red; }</style>"
+        ));
+
+        doc.remove_head_element("meta:name:description");
+        let mut after_remove = String::new();
+        doc.render(&mut after_remove).unwrap();
+        assert!(!after_remove.contains("meta:name:description"));
+        assert!(after_remove.contains("link:rel:canonical"));
+        assert!(after_remove.contains("style:id:theme"));
     }
 }

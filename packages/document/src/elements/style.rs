@@ -74,9 +74,34 @@ impl StyleProps {
 /// </div>
 #[component]
 pub fn Style(props: StyleProps) -> Element {
-    use_update_warning(&props, "Style {}");
+    let attributes = props.attributes();
+    let key = if props.href.is_none() {
+        find_attr_value(&attributes, "id").map(|id| format!("style:id:{id}"))
+    } else {
+        None
+    };
+    let is_keyed = key.is_some();
+
+    use_update_warning_if(!is_keyed, &props, "Style {}");
+
+    let keyed_contents = if is_keyed {
+        match props.style_contents() {
+            Ok(contents) => Some(contents),
+            Err(err) => {
+                err.log("Style");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let sync_key = if keyed_contents.is_some() { key } else { None };
+    use_keyed_head_element(sync_key, "style", attributes, keyed_contents);
 
     use_hook(|| {
+        if is_keyed {
+            return;
+        }
         let document = document();
         let mut insert_style = document.create_head_component();
         if let Some(href) = &props.href

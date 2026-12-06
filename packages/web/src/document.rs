@@ -162,6 +162,42 @@ impl Document for WebDocument {
             _ = append_element_to_head("link", &props.attributes(), None);
         });
     }
+
+    fn upsert_head_element(
+        &self,
+        key: &str,
+        tag: &str,
+        attributes: &[(&str, String)],
+        contents: Option<String>,
+    ) {
+        let key = key.to_string();
+        let tag = tag.to_string();
+        let attributes: Vec<(String, String)> = attributes
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.clone()))
+            .collect();
+        queue_root_effect(move || {
+            _ = upsert_element_in_head(&key, &tag, &attributes, contents.as_deref());
+        });
+    }
+
+    fn remove_head_element(&self, key: &str) {
+        let key = key.to_string();
+        queue_root_effect(move || {
+            _ = remove_element_from_head(&key);
+        });
+    }
+}
+
+/// Schedules head DOM mutations on `ScopeId::ROOT` so removals triggered during
+/// child component `use_drop` are never queued onto a scope about to be removed
+/// from `VirtualDom::scopes`, while preserving FIFO ordering across upserts and removals.
+fn queue_root_effect(f: impl FnOnce() + 'static) {
+    if let Some(runtime) = Runtime::try_current() {
+        runtime.in_scope(ScopeId::ROOT, || queue_effect(f));
+    } else {
+        f();
+    }
 }
 
 fn append_element_to_head(
@@ -181,6 +217,133 @@ fn append_element_to_head(
         element.set_text_content(text_content);
     }
     head.append_child(&element)?;
+
+    Ok(())
+}
+
+fn find_head_element_by_key(
+    head: &web_sys::HtmlHeadElement,
+    key: &str,
+) -> Option<web_sys::Element> {
+    let nodes = head.child_nodes();
+    for i in 0..nodes.length() {
+        let Some(node) = nodes.item(i) else {
+            continue;
+        };
+        let Ok(element) = node.dyn_into::<web_sys::Element>() else {
+            continue;
+        };
+        if element
+            .get_attribute(dioxus_document::HEAD_KEY_ATTR)
+            .as_deref()
+            == Some(key)
+        {
+            return Some(element);
+        }
+    }
+    None
+}
+
+fn upsert_element_in_head(
+    key: &str,
+    tag: &str,
+    attributes: &[(String, String)],
+    text_content: Option<&str>,
+) -> Result<(), JsValue> {
+    let window = web_sys::window().expect("no global `window` exists");
+    let document = window.document().expect("should have a document on window");
+    let head = document.head().expect("document should have a head");
+
+    let mut existing = find_head_element_by_key(&head, key);
+    if existing.is_none()
+        && let Some((_, id)) = attributes.iter().find(|(k, _)| k == "id")
+        && let Some(by_id) = document.get_element_by_id(id)
+        && by_id
+            .parent_node()
+            .is_some_and(|parent| parent.is_same_node(Some(head.as_ref())))
+        && by_id.tag_name().eq_ignore_ascii_case(tag)
+    {
+        by_id.set_attribute(dioxus_document::HEAD_KEY_ATTR, key)?;
+        existing = Some(by_id);
+    }
+
+    let created = existing.is_none();
+    let element = match existing {
+        Some(element) => element,
+        None => {
+            let element = document.create_element(tag)?;
+            element.set_attribute(dioxus_document::HEAD_KEY_ATTR, key)?;
+            element
+        }
+    };
+
+    let attr_names = element.get_attribute_names();
+    for i in 0..attr_names.length() {
+        if let Some(name) = attr_names.get(i).as_string()
+            && name != dioxus_document::HEAD_KEY_ATTR
+            && !attributes
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case(&name))
+        {
+            element.remove_attribute(&name)?;
+        }
+    }
+
+    for (name, value) in attributes {
+        if name != dioxus_document::HEAD_KEY_ATTR
+            && element.get_attribute(name).as_deref() != Some(value.as_str())
+        {
+            element.set_attribute(name, value)?;
+        }
+    }
+
+    match text_content {
+        Some(text) => {
+            if element.text_content().as_deref() != Some(text) {
+                element.set_text_content(Some(text));
+            }
+        }
+        None if !created => {
+            if element.text_content().is_some_and(|text| !text.is_empty()) {
+                element.set_text_content(None);
+            }
+        }
+        None => {}
+    }
+
+    if created {
+        head.append_child(&element)?;
+    }
+
+    Ok(())
+}
+
+fn remove_element_from_head(key: &str) -> Result<(), JsValue> {
+    let window = web_sys::window().expect("no global `window` exists");
+    let document = window.document().expect("should have a document on window");
+    let head = document.head().expect("document should have a head");
+
+    let nodes = head.child_nodes();
+    let mut to_remove = Vec::new();
+    for i in 0..nodes.length() {
+        let Some(node) = nodes.item(i) else {
+            continue;
+        };
+        let Ok(element) = node.dyn_into::<web_sys::Element>() else {
+            continue;
+        };
+        if element
+            .get_attribute(dioxus_document::HEAD_KEY_ATTR)
+            .as_deref()
+            == Some(key)
+        {
+            to_remove.push(element);
+        }
+    }
+
+    for element in to_remove {
+        element.remove();
+    }
 
     Ok(())
 }

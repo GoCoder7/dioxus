@@ -66,12 +66,39 @@ impl MetaProps {
 /// Any updates to the props after the first render will not be reflected in the head.
 ///
 /// </div>
+fn meta_head_key(attributes: &[(&str, String)]) -> Option<String> {
+    if let Some(id) = find_attr_value(attributes, "id") {
+        return Some(format!("meta:id:{id}"));
+    }
+    if let Some(name) = find_attr_value(attributes, "name") {
+        return Some(format!("meta:name:{name}"));
+    }
+    if let Some(property) = find_attr_value(attributes, "property") {
+        return Some(format!("meta:property:{property}"));
+    }
+    if let Some(http_equiv) = find_attr_value(attributes, "http-equiv") {
+        return Some(format!("meta:http-equiv:{http_equiv}"));
+    }
+    if find_attr_value(attributes, "charset").is_some() {
+        return Some("meta:charset".to_string());
+    }
+    None
+}
+
 #[component]
 #[doc(alias = "<meta>")]
 pub fn Meta(props: MetaProps) -> Element {
-    use_update_warning(&props, "Meta {}");
+    let attributes = props.attributes();
+    let key = meta_head_key(&attributes);
+    let is_keyed = key.is_some();
+
+    use_update_warning_if(!is_keyed, &props, "Meta {}");
+    use_keyed_head_element(key, "meta", attributes, None);
 
     use_hook(|| {
+        if is_keyed {
+            return;
+        }
         let document = document();
         let insert_link = document.create_head_component();
 
