@@ -21,6 +21,7 @@ syn = { workspace = true, features = ["full", "extra-traits", "visit", "visit-mu
 
 [features]
 default = []
+source-locations = []
 
 [dev-dependencies]
 prettyplease = { workspace = true }

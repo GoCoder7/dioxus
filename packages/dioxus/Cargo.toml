@@ -108,6 +108,7 @@ server = [
 
 # This feature just disables the no-renderer-enabled warning
 third-party-renderer = []
+source-locations = ["dioxus-core/source-locations"]
 
 [dev-dependencies]
 futures-util = { workspace = true }

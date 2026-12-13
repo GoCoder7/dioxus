@@ -32,10 +32,35 @@ fn group_sibling_views(views: Vec<TokenStream2>) -> Vec<TokenStream2> {
 /// Drives a [`TemplateStatsBuilder`] from a canonical fill-order walk so the predicted op/string/
 /// anchor capacities match the ops the typed view builder emits. The single authoritative
 /// traversal lives in [`crate::visit_roots`]; this is its stats consumer.
+#[cfg(feature = "source-locations")]
+const DX_SOURCE_ATTR: &str = "data-dx-source";
+
+#[cfg(feature = "source-locations")]
+const DX_COMPONENT_ATTR: &str = "data-dx-component";
+
+/// Check whether `element` already specifies an attribute named `target` (ASCII case-insensitive).
+///
+/// Strictly skips `AttributeName::Spread(_)` because `AttributeName::resolved()` panics with
+/// `unreachable!()` on spread attributes.
+#[cfg(feature = "source-locations")]
+fn element_has_explicit_attr(element: &Element, target: &str) -> bool {
+    element.merged_attributes.iter().any(|attr| match &attr.name {
+        AttributeName::Spread(_) => false,
+        AttributeName::Custom(lit) => lit.value().eq_ignore_ascii_case(target),
+        AttributeName::BuiltIn(ident) => {
+            let raw = ident.to_string();
+            let stripped = raw.strip_prefix("r#").unwrap_or(&raw);
+            stripped.eq_ignore_ascii_case(target)
+        }
+    })
+}
+
 #[derive(Default)]
 struct StatsCollector {
     stats: TemplateStatsBuilder,
     following_static_at_parent: bool,
+    #[cfg(feature = "source-locations")]
+    depth: usize,
 }
 
 impl<'a> FillOrderVisitor<'a> for StatsCollector {
@@ -50,12 +75,29 @@ impl<'a> FillOrderVisitor<'a> for StatsCollector {
         Some(())
     }
 
-    fn open_element(&mut self, _element: &'a Element) -> Option<()> {
+    fn open_element(&mut self, element: &'a Element) -> Option<()> {
         self.stats.open_element(None);
+        #[cfg(feature = "source-locations")]
+        {
+            let is_root = self.depth == 0;
+            self.depth += 1;
+            if !element_has_explicit_attr(element, DX_SOURCE_ATTR) {
+                self.stats.static_attr(Some(false));
+            }
+            if is_root && !element_has_explicit_attr(element, DX_COMPONENT_ATTR) {
+                self.stats.dynamic_attr();
+            }
+        }
+        #[cfg(not(feature = "source-locations"))]
+        let _ = element;
         Some(())
     }
 
     fn close_element(&mut self, _element: &'a Element) -> Option<()> {
+        #[cfg(feature = "source-locations")]
+        {
+            self.depth = self.depth.saturating_sub(1);
+        }
         self.stats.close_element();
         Some(())
     }
@@ -352,6 +394,8 @@ struct ViewBuilder {
     hot_reload_dynamic_attrs: Vec<TokenStream2>,
     hot_reload_key: Option<TokenStream2>,
     next_marker: usize,
+    #[cfg(feature = "source-locations")]
+    depth: usize,
 }
 
 impl ViewBuilder {
@@ -367,6 +411,8 @@ impl ViewBuilder {
             hot_reload_dynamic_attrs: Vec::new(),
             hot_reload_key: None,
             next_marker: 0,
+            #[cfg(feature = "source-locations")]
+            depth: 0,
         }
     }
 
@@ -430,9 +476,35 @@ impl ViewBuilder {
     ) -> TokenStream2 {
         let tag = self.element_tag(element);
 
+        #[cfg(feature = "source-locations")]
+        let is_root = self.depth == 0;
+        #[cfg(feature = "source-locations")]
+        {
+            self.depth += 1;
+        }
+
         let mut attrs = TokenStream2::new();
         for attr in &element.merged_attributes {
             attrs.extend(element.typed_builder_attribute(attr, self));
+        }
+
+        #[cfg(feature = "source-locations")]
+        {
+            let span = element.name.span();
+            if !element_has_explicit_attr(element, DX_SOURCE_ATTR) {
+                let source_value = quote_spanned! { span =>
+                    ::core::concat!(::core::file!(), ":", ::core::line!(), ":", ::core::column!())
+                };
+                attrs.extend(self.static_attr(
+                    span,
+                    quote! { #DX_SOURCE_ATTR },
+                    source_value,
+                    quote! { None::<&'static str> },
+                ));
+            }
+            if is_root && !element_has_explicit_attr(element, DX_COMPONENT_ATTR) {
+                attrs.extend(self.dynamic_component_attr(span));
+            }
         }
 
         // Allocate the key's formatted segments before the children's. The canonical fill order
@@ -458,6 +530,11 @@ impl ViewBuilder {
             let rest = rest.iter();
             quote! { #tag #attrs.child(#first) #(.child(#rest))* }
         };
+
+        #[cfg(feature = "source-locations")]
+        {
+            self.depth = self.depth.saturating_sub(1);
+        }
 
         if emit_diagnostics {
             quote! {{
@@ -580,6 +657,29 @@ impl ViewBuilder {
             }
         }
         formatted.quote_with_dynamic_ids(&dynamic_ids)
+    }
+
+    #[cfg(feature = "source-locations")]
+    fn dynamic_component_attr(&mut self, span: proc_macro2::Span) -> TokenStream2 {
+        let id = self.dynamic_attr_count;
+        self.dynamic_attr_count += 1;
+        self.hot_reload_dynamic_attrs
+            .push(quote! { dioxus_vdom::internal::HotReloadDynamicAttribute::Dynamic(#id) });
+        let marker = self.next_ident("__DioxusComp");
+        self.definitions.push(quote_spanned! { span =>
+            struct #marker;
+        });
+        let attr = quote_spanned! { span =>
+            dioxus_vdom::view::dynamic_attributes_builder(::std::boxed::Box::new([
+                dioxus_vdom::Attribute::new(
+                    #DX_COMPONENT_ATTR,
+                    ::core::any::type_name::<#marker>(),
+                    None,
+                    false,
+                )
+            ]))
+        };
+        quote! { .attribute(#attr) }
     }
 
     fn static_attr(
@@ -913,5 +1013,164 @@ mod tests {
         assert!(TemplateBody::path_bits_exceed_limit(&dynamic_siblings(
             TEMPLATE_SLOT_PATH_MAX_PATH_BITS + 1
         )));
+    }
+
+    #[cfg(not(feature = "source-locations"))]
+    #[test]
+    fn source_locations_disabled_emits_no_dx_attrs_or_extra_stats() {
+        let body: TemplateBody = syn::parse2(quote! {
+            div {
+                span {}
+            }
+        })
+        .unwrap();
+
+        let stats = sibling_storage_stats(&body.roots);
+        assert_eq!(stats.ops, 6);
+        assert_eq!(stats.strings, 4);
+
+        let BodyNode::Element(root_el) = &body.roots[0] else {
+            panic!("expected root element");
+        };
+        let el_stats = element_storage_stats(root_el);
+        assert_eq!(el_stats.ops, 6);
+        assert_eq!(el_stats.strings, 4);
+
+        let tokens = body.to_token_stream().to_string();
+        assert!(!tokens.contains("data-dx-source"));
+        assert!(!tokens.contains("data-dx-component"));
+    }
+
+    #[cfg(feature = "source-locations")]
+    #[test]
+    fn source_locations_enabled_stats_and_tokens_root_and_child() {
+        let body: TemplateBody = syn::parse2(quote! {
+            div {
+                span {}
+            }
+        })
+        .unwrap();
+
+        // 2 elements (6 ops, 4 strings with namespace slack)
+        // + root data-dx-source static (3 ops, 2 strings) + root data-dx-component dynamic (1 dyn attr, +1 anchor)
+        // + child data-dx-source static (3 ops, 2 strings)
+        let stats = sibling_storage_stats(&body.roots);
+        assert_eq!(stats.ops, 12);
+        assert_eq!(stats.strings, 8);
+        assert_eq!(stats.dynamic_attributes, 1);
+        assert_eq!(stats.anchors, 2);
+
+        let BodyNode::Element(root_el) = &body.roots[0] else {
+            panic!("expected root element");
+        };
+        let el_stats = element_storage_stats(root_el);
+        assert_eq!(el_stats.ops, 12);
+        assert_eq!(el_stats.strings, 8);
+        assert_eq!(el_stats.dynamic_attributes, 1);
+        assert_eq!(el_stats.anchors, 2);
+
+        let tokens = body.to_token_stream().to_string();
+        assert_eq!(tokens.matches("\"data-dx-source\"").count(), 2);
+        assert_eq!(tokens.matches("\"data-dx-component\"").count(), 1);
+        assert!(tokens.contains(":: core :: concat !"));
+        assert!(tokens.contains(":: core :: file ! ()"));
+        assert!(tokens.contains(":: core :: line ! ()"));
+        assert!(tokens.contains(":: core :: column ! ()"));
+        assert!(tokens.contains(":: core :: any :: type_name :: < __DioxusComp"));
+    }
+
+    #[cfg(feature = "source-locations")]
+    #[test]
+    fn source_locations_enabled_sibling_roots_each_get_component() {
+        let body: TemplateBody = syn::parse2(quote! {
+            div {}
+            p {}
+        })
+        .unwrap();
+
+        // 2 root elements (6 ops, 4 strings, 2 static root anchors)
+        // + 2 injected static data-dx-source (6 ops, 4 strings)
+        // + 2 injected dynamic data-dx-component (2 dynamic_attributes, +2 anchors)
+        let stats = sibling_storage_stats(&body.roots);
+        assert_eq!(stats.ops, 12);
+        assert_eq!(stats.strings, 8);
+        assert_eq!(stats.dynamic_attributes, 2);
+        assert_eq!(stats.anchors, 4);
+
+        let tokens = body.to_token_stream().to_string();
+        assert_eq!(tokens.matches("\"data-dx-source\"").count(), 2);
+        assert_eq!(tokens.matches("\"data-dx-component\"").count(), 2);
+    }
+
+    #[cfg(feature = "source-locations")]
+    #[test]
+    fn source_locations_respects_explicit_overrides_case_insensitively() {
+        let body: TemplateBody = syn::parse2(quote! {
+            div {
+                "data-dx-source": "custom.rs:1:1",
+                "DATA-DX-COMPONENT": "CustomComp",
+                span {
+                    "Data-Dx-Source": "child.rs:2:3",
+                }
+            }
+        })
+        .unwrap();
+
+        let BodyNode::Element(root_el) = &body.roots[0] else {
+            panic!("expected root element");
+        };
+        assert!(element_has_explicit_attr(root_el, DX_SOURCE_ATTR));
+        assert!(element_has_explicit_attr(root_el, DX_COMPONENT_ATTR));
+
+        // 2 elements (6 ops, 4 strings) + 3 user static attrs (3 * (4 ops, 3 strings)) + 0 injected
+        let stats = sibling_storage_stats(&body.roots);
+        assert_eq!(stats.ops, 18);
+        assert_eq!(stats.strings, 13);
+        assert_eq!(stats.dynamic_attributes, 0);
+        assert_eq!(stats.anchors, 1);
+
+        let tokens = body.to_token_stream().to_string();
+        assert!(!tokens.contains(":: core :: concat !"));
+        assert!(!tokens.contains(":: core :: file ! ()"));
+        assert!(!tokens.contains("type_name"));
+        assert_eq!(tokens.matches("\"data-dx-source\"").count(), 1);
+        assert_eq!(tokens.matches("\"DATA-DX-COMPONENT\"").count(), 1);
+        assert_eq!(tokens.matches("\"Data-Dx-Source\"").count(), 1);
+    }
+
+    #[cfg(feature = "source-locations")]
+    #[test]
+    fn source_locations_handles_spread_attributes_without_panicking() {
+        let body: TemplateBody = syn::parse2(quote! {
+            div {
+                ..root_attrs,
+                span {
+                    ..child_attrs,
+                }
+            }
+        })
+        .unwrap();
+
+        // 2 elements (6 ops, 4 strings) + 2 static data-dx-source (6 ops, 4 strings)
+        // + 2 user spreads + 1 root dynamic data-dx-component (coalesced into root anchor)
+        let stats = sibling_storage_stats(&body.roots);
+        assert_eq!(stats.ops, 12);
+        assert_eq!(stats.strings, 8);
+        assert_eq!(stats.dynamic_attributes, 3);
+        assert_eq!(stats.anchors, 3);
+
+        let BodyNode::Element(root_el) = &body.roots[0] else {
+            panic!("expected root element");
+        };
+        assert!(!element_has_explicit_attr(root_el, DX_SOURCE_ATTR));
+        let el_stats = element_storage_stats(root_el);
+        assert_eq!(el_stats.ops, 12);
+        assert_eq!(el_stats.strings, 8);
+        assert_eq!(el_stats.dynamic_attributes, 3);
+        assert_eq!(el_stats.anchors, 3);
+
+        let tokens = body.to_token_stream().to_string();
+        assert_eq!(tokens.matches("\"data-dx-source\"").count(), 2);
+        assert_eq!(tokens.matches("\"data-dx-component\"").count(), 1);
     }
 }

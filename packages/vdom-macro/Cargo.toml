@@ -30,6 +30,7 @@ trybuild = { workspace = true }
 
 [features]
 default = []
+source-locations = ["dioxus-rsx/source-locations"]
 
 [package.metadata.docs.rs]
 cargo-args = ["-Zunstable-options", "-Zrustdoc-scrape-examples"]
